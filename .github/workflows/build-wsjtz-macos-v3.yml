@@ -232,3 +232,4 @@ jobs:
             Unofficial macOS build of WSJT-Z `${{ inputs.ref || 'v2.0.21' }}` from https://github.com/sq9fve/wsjt-z (GPL-3.0).
             Ad-hoc signed, not notarized. Open the DMG and read "READ ME FIRST.txt".
           files: dist/*
+# rebuild trigger 2026-12-11T15:34:22Z
