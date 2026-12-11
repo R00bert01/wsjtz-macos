@@ -2,7 +2,7 @@
 # using GitHub's free macOS runners.
 #
 # Setup: put this file in any GitHub repo of yours at
-#   .github/workflows/build-wsjtz-macos-v3.yml
+#   .github/workflows/build-wsjtz-macos-v4.yml
 # then go to Actions -> "Build WSJT-Z for macOS" -> Run workflow.
 # The DMG appears under the run's "Artifacts" (and optionally as a Release).
 #
@@ -45,7 +45,7 @@ jobs:
       - id: m
         run: |
           items=()
-          if [ "${{ github.event_name == 'push' || inputs.build_arm64 }}" = "true" ]; then items+=('{"runner":"macos-15","arch":"arm64"}'); fi
+          if [ "${{ github.event_name == 'push' || inputs.build_arm64 }}" = "true" ]; then items+=('{"runner":"macos-latest","arch":"arm64"}'); fi
           if [ "${{ inputs.build_intel }}" = "true" ]; then items+=('{"runner":"macos-15-intel","arch":"x86_64"}'); fi
           if [ ${#items[@]} -eq 0 ]; then echo "Pick at least one architecture"; exit 1; fi
           json="{\"include\":[$(IFS=,; echo "${items[*]}")]}"
@@ -232,4 +232,4 @@ jobs:
             Unofficial macOS build of WSJT-Z `${{ inputs.ref || 'v2.0.21' }}` from https://github.com/sq9fve/wsjt-z (GPL-3.0).
             Ad-hoc signed, not notarized. Open the DMG and read "READ ME FIRST.txt".
           files: dist/*
-# rebuild trigger 2026-12-11T15:34:22Z
+
