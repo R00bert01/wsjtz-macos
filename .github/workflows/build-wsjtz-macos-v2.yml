@@ -1,0 +1,234 @@
+# Build WSJT-Z (https://github.com/sq9fve/wsjt-z) as a macOS app + DMG
+# using GitHub's free macOS runners.
+#
+# Setup: put this file in any GitHub repo of yours at
+#   .github/workflows/build-wsjtz-macos-v2.yml
+# then go to Actions -> "Build WSJT-Z for macOS" -> Run workflow.
+# The DMG appears under the run's "Artifacts" (and optionally as a Release).
+#
+# Based on the project's own doc/build-osx.sh (Homebrew + Qt5 + gfortran).
+
+name: Build WSJT-Z for macOS
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/**"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "WSJT-Z tag or branch to build (e.g. master, or a release tag)"
+        default: "v2.0.21"
+        required: true
+      build_arm64:
+        description: "Build for Apple Silicon (M1/M2/M3/M4)"
+        type: boolean
+        default: true
+      build_intel:
+        description: "Build for Intel Macs (slow: Homebrew may compile Qt5 from source, can take hours)"
+        type: boolean
+        default: false
+      publish_release:
+        description: "Also publish the DMG(s) as a GitHub Release in this repo"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: |
+          items=()
+          if [ "${{ github.event_name == 'push' || inputs.build_arm64 }}" = "true" ]; then items+=('{"runner":"macos-15","arch":"arm64"}'); fi
+          if [ "${{ inputs.build_intel }}" = "true" ]; then items+=('{"runner":"macos-15-intel","arch":"x86_64"}'); fi
+          if [ ${#items[@]} -eq 0 ]; then echo "Pick at least one architecture"; exit 1; fi
+          json="{\"include\":[$(IFS=,; echo "${items[*]}")]}"
+          echo "matrix=$json" >> "$GITHUB_OUTPUT"
+          echo "$json"
+
+  build:
+    needs: plan
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+    steps:
+      - name: Check out WSJT-Z source
+        uses: actions/checkout@v4
+        with:
+          repository: sq9fve/wsjt-z
+          ref: ${{ inputs.ref || 'v2.0.21' }}
+          path: src
+          fetch-depth: 1
+
+      - name: Install build dependencies (Homebrew)
+        run: |
+          eval "$(brew shellenv)"
+          brew update
+          for f in ninja pkg-config gcc boost fftw hamlib libusb portaudio qt@5; do
+            brew list --formula "$f" >/dev/null 2>&1 || brew install "$f"
+          done
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          cmake --version | head -1
+
+      - name: Configure
+        working-directory: src
+        run: |
+          eval "$(brew shellenv)"
+          QT5_PREFIX="$(brew --prefix qt@5)"
+          if command -v gfortran >/dev/null 2>&1; then
+            FC="$(command -v gfortran)"
+          else
+            FC="$(ls "$(brew --prefix)"/bin/gfortran-* | sort -V | tail -n1)"
+          fi
+          echo "Using gfortran: $FC"; "$FC" --version | head -1
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="${{ matrix.arch }}" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0" \
+            -DCMAKE_Fortran_COMPILER="$FC" \
+            -DCMAKE_PREFIX_PATH="$QT5_PREFIX;$(brew --prefix)" \
+            -DQt5_DIR="$QT5_PREFIX/lib/cmake/Qt5" \
+            -DFFTW3_ROOT_DIR="$(brew --prefix fftw)" \
+            -DHamlib_ROOT="$(brew --prefix hamlib)" \
+            -DUsb_ROOT="$(brew --prefix libusb)" \
+            -DWSJT_SKIP_MANPAGES=ON \
+            -DWSJT_GENERATE_DOCS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/stage"
+
+      - name: Build and bundle (cmake install runs fixup_bundle)
+        working-directory: src
+        run: |
+          cmake --build build -j"$(sysctl -n hw.ncpu)"
+          cmake --install build
+
+      - name: Rename app, check it is self-contained, sign (ad-hoc)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          SRC_APP="$(find stage -maxdepth 2 -name '*.app' -type d | head -n1)"
+          test -n "$SRC_APP" || { echo "No .app found in stage/"; find stage -maxdepth 3; exit 1; }
+          echo "Built bundle: $SRC_APP"
+          # Name it WSJT-Z.app so it doesn't overwrite an existing WSJT-X install
+          mkdir -p out
+          rm -rf out/WSJT-Z.app
+          cp -R "$SRC_APP" out/WSJT-Z.app
+          APP="out/WSJT-Z.app"
+
+          # Fail if anything still points at Homebrew (would only run on this machine)
+          bad=0
+          while IFS= read -r f; do
+            if file "$f" | grep -q 'Mach-O'; then
+              if otool -L "$f" | tail -n +2 | grep -E '/opt/homebrew|/usr/local/(opt|Cellar|lib)'; then
+                echo "  ^ unbundled dependency in $f"; bad=1
+              fi
+            fi
+          done < <(find "$APP" -type f \( -perm -111 -o -name '*.dylib' \))
+          [ "$bad" -eq 0 ] || { echo "App is not self-contained"; exit 1; }
+
+          lipo -archs "$APP/Contents/MacOS/wsjtx" || true
+
+          # Ad-hoc sign the whole bundle with the project's hardware entitlements
+          # (audio input, USB, serial for CAT/PTT)
+          codesign --force --deep --sign - --entitlements Darwin/entitlements.plist "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Make DMG
+        working-directory: src
+        run: |
+          set -euo pipefail
+          SHORT="$(git rev-parse --short HEAD)"
+          REF="$(echo '${{ inputs.ref || 'v2.0.21' }}' | tr '/ ' '--')"
+          NAME="WSJT-Z-${REF}-${SHORT}-macOS-${{ matrix.arch }}"
+          echo "DMG_NAME=$NAME" >> "$GITHUB_ENV"
+
+          mkdir -p dmgroot
+          cp -R out/WSJT-Z.app dmgroot/
+          ln -s /Applications dmgroot/Applications
+
+          # Shared-memory fix (needed once per Mac, like WSJT-X / JTDX)
+          cat > dmgroot/com.wsjtz.sysctl.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>Label</key><string>com.wsjtz.sysctl</string>
+              <key>Program</key><string>/usr/sbin/sysctl</string>
+              <key>ProgramArguments</key>
+              <array>
+                  <string>/usr/sbin/sysctl</string>
+                  <string>kern.sysv.shmmax=134217728</string>
+                  <string>kern.sysv.shmall=32768</string>
+              </array>
+              <key>RunAtLoad</key><true/>
+          </dict>
+          </plist>
+          EOF
+
+          cat > "dmgroot/READ ME FIRST.txt" <<'EOF'
+          WSJT-Z for macOS (unofficial build from the WSJT-Z source, sq9fve/wsjt-z)
+
+          1) Drag WSJT-Z.app onto the Applications folder.
+
+          2) First launch: this build is not notarized by Apple, so macOS will block it.
+             Either open Terminal and run:
+                 xattr -dr com.apple.quarantine /Applications/WSJT-Z.app
+             or try to open it once, then go to System Settings > Privacy & Security
+             and click "Open Anyway".
+
+          3) One-time shared-memory setup (skip if you already did this for WSJT-X or JTDX
+             AND you see shmmax >= 134217728 with:  sysctl kern.sysv.shmmax)
+                 sudo cp /Volumes/WSJT-Z/com.wsjtz.sysctl.plist /Library/LaunchDaemons/
+                 sudo chown root:wheel /Library/LaunchDaemons/com.wsjtz.sysctl.plist
+             On macOS 14.6 and later also enable it under
+                 System Settings > General > Login Items & Extensions  (sysctl = ON)
+             Then reboot. Without this WSJT-Z fails with a shared memory error.
+
+          4) Allow microphone access when asked (that is your radio's audio input).
+
+          Note: WSJT-Z uses the same settings location as WSJT-X (org.k1jt.wsjtx),
+          so it will pick up your WSJT-X configuration.
+          EOF
+
+          hdiutil create -volname "WSJT-Z" -srcfolder dmgroot -ov -format UDZO "$NAME.dmg"
+          shasum -a 256 "$NAME.dmg" | tee "$NAME.dmg.sha256"
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.DMG_NAME }}
+          path: |
+            src/${{ env.DMG_NAME }}.dmg
+            src/${{ env.DMG_NAME }}.dmg.sha256
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: ${{ github.event_name == 'push' || inputs.publish_release }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: wsjtz-macos-${{ inputs.ref || 'v2.0.21' }}-${{ github.run_number }}
+          name: WSJT-Z ${{ inputs.ref || 'v2.0.21' }} for macOS (build ${{ github.run_number }})
+          body: |
+            Unofficial macOS build of WSJT-Z `${{ inputs.ref || 'v2.0.21' }}` from https://github.com/sq9fve/wsjt-z (GPL-3.0).
+            Ad-hoc signed, not notarized. Open the DMG and read "READ ME FIRST.txt".
+          files: dist/*
